@@ -46,8 +46,11 @@ def _del_authinfo():
     del __authinfos[threading.currentThread()]
 
 
-class OLPCURLopener(urllib.request.FancyURLopener):
-    version = "OLPCReader/1.0; +mailto:nicestep@gmail.com"
+USER_AGENT = "OLPCReader/1.0 (https://github.com/sugarlabs/readetexts)"
+
+
+def _build_request(url):
+    return urllib.request.Request(url, headers={'User-Agent': USER_AGENT})
 
 
 class GlibTCPServer(socketserver.TCPServer):
@@ -216,8 +219,7 @@ class GlibURLDownloader(GObject.GObject):
         GObject.GObject.__init__(self)
 
     def start(self, destfile=None, destfd=None):
-        urllib.request._urlopener = OLPCURLopener()
-        self._info = urllib.request.urlopen(self._url)
+        self._info = urllib.request.urlopen(_build_request(self._url))
         self._outf = None
         self._fname = None
         if destfd and not destfile:

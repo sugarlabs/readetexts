@@ -22,6 +22,7 @@ gi.require_version('TelepathyGLib', '0.12')
 from readtoolbar import SpeechToolbar
 import network
 import pgconvert
+import bookurl
 import rtfconvert
 import xopower
 import speech
@@ -1166,7 +1167,7 @@ class ReadEtextsActivity(activity.Activity):
         tv = selection.get_tree_view()
         model = tv.get_model()
         sel = selection.get_selected()
-        if sel:
+        if sel and sel[1] is not None:
             model, _iter = sel
             self.selected_title = model.get_value(_iter, COLUMN_TITLE)
             self.selected_author = model.get_value(_iter, COLUMN_AUTHOR)
@@ -1200,34 +1201,65 @@ class ReadEtextsActivity(activity.Activity):
                     words_found = words_found + 1
                 i = i + 1
             if words_found == len(search_tuple):
+                book_tuple = bookurl.parse_catalog_line(line)
+                if book_tuple is None:
+                    logger.debug('Skipping malformed catalog line: %r', line)
+                    continue
                 _iter = self.ls.append()
-                book_tuple = line.split('|')
                 self.ls.set(_iter, COLUMN_TITLE, book_tuple[0],  COLUMN_AUTHOR, book_tuple[1],  COLUMN_PATH,
-                            book_tuple[2].rstrip())
+                            book_tuple[2])
         f.close()
         self.list_scroller.show()
         self.list_scroller_visible = True
 
     def get_book(self):
-        self.retry = 0
         self.progressbar.show()
         self.books_toolbar.enable_button(False)
         self.list_scroller.props.sensitive = False
-        if self.selected_path.startswith('PGA'):
-            logger.debug(self.selected_path.replace(
-                'PGA', 'http://gutenberg.net.au'))
-            GObject.idle_add(self.download_book,  self.selected_path.replace('PGA', 'http://gutenberg.net.au'),
-                             self.get_book_result_cb)
-        elif self.selected_path.startswith('/etext'):
-            logger.debug("http://www.gutenberg.org/dirs" +
-                         self.selected_path + "108.zip")
-            GObject.idle_add(self.download_book,  "http://www.gutenberg.org/dirs" + self.selected_path + "108.zip",
-                             self.get_old_book_result_cb)
-        else:
-            logger.debug("http://www.gutenberg.org/dirs" +
-                         self.selected_path + ".zip")
-            GObject.idle_add(self.download_book,  "http://www.gutenberg.org/dirs" + self.selected_path + "-8.zip",
-                             self.get_iso_book_result_cb)
+        try:
+            kind, urls = bookurl.download_candidates(self.selected_path)
+        except bookurl.CatalogPathError as e:
+            logger.debug('Cannot download catalog path %r: %s',
+                         self.selected_path, e.reason)
+            self._download_failed(self._catalog_path_message(e.reason))
+            return
+        logger.debug('Download candidates for %r (%s): %r',
+                     self.selected_path, kind, urls)
+        self._download_urls = urls
+        self._download_index = 0
+        self._download_errors = []
+        GObject.idle_add(self.download_book, urls[0],
+                         self.get_book_result_cb)
+
+    def _catalog_path_message(self, reason):
+        if reason == 'old-etext':
+            return _('Could not download ') + self.selected_title + _(
+                ': this old catalog entry does not contain the book number.')
+        return _('Could not download ') + self.selected_title + _(
+            ': the catalog entry for this book is damaged.')
+
+    def _download_failed(self, message):
+        self.list_scroller.props.sensitive = True
+        self.books_toolbar.enable_button(True)
+        self.progressbar.hide()
+        self.progressbar.set_fraction(0.0)
+        self._download_urls = []
+        logger.debug('Download failed: %s', message)
+        self.alert(_('Error'), message)
+        self.download_content_length = 0
+        self.download_content_type = None
+
+    def _try_next_download(self, reason):
+        """Try the next candidate address, or report failure."""
+        self._download_errors.append(reason)
+        self._download_index += 1
+        urls = getattr(self, '_download_urls', [])
+        if self._download_index < len(urls):
+            url = urls[self._download_index]
+            logger.debug('Trying next address %s', url)
+            GObject.idle_add(self.download_book, url, self.get_book_result_cb)
+            return True
+        return False
 
     def download_book(self,  url,  result_cb):
         path = os.path.join(self.get_activity_root(), 'instance',
@@ -1236,50 +1268,57 @@ class ReadEtextsActivity(activity.Activity):
         getter.connect("finished", result_cb)
         getter.connect("progress", self.get_book_progress_cb)
         getter.connect("error", self.get_book_error_cb)
-        logger.debug("Starting download to %s...", path)
+        logger.debug("Starting download of %s to %s...", url, path)
         try:
             getter.start(path)
-            self.download_content_length = getter.get_content_length()
+            try:
+                self.download_content_length = getter.get_content_length()
+            except (TypeError, ValueError):
+                # Chunked responses have no Content-Length header.
+                self.download_content_length = 0
             self.download_content_type = getter.get_content_type()
             self.textview.grab_focus()
         except urllib.error.HTTPError as e:
-            self.retry +=1
-            if '.zip' in url and self.retry <= 2:
-                self.download_book("http://www.gutenberg.org/dirs" +
-                               self.selected_path + ".zip",  self.get_book_result_cb)
+            logger.debug('HTTP error %s for %s', e.code, url)
+            if e.code in (404, 410) and self._try_next_download(
+                    '%s: HTTP %s' % (url, e.code)):
+                return
+            if e.code in (404, 410):
+                self._download_failed(
+                    _('Could not download ') + self.selected_title + _(
+                        ': the book was not found on the server.'))
             else:
-                self.retry = 0
-                self.alert(_('Error'), _(
-                    'Connection timed out for ') + self.selected_title)
-                self.get_book_error_cb(getter, _("Couldn't find ") + self.selected_title + _('Error') + str(e))
-        except:
-            self.alert(_('Error'), _(
-                'Connection timed out for ') + self.selected_title)
-            self.get_book_error_cb(getter, _('Connection timed out for ') + self.selected_title)
-
-    def get_iso_book_result_cb(self, getter, tempfile, suggested_name):
-        # FIXME This doesn't work anymore. After Exception, Callback is not called.
-        if self.download_content_type.startswith('text/html'):
-            # got an error page instead
-            self.download_book("http://www.gutenberg.org/dirs" +
-                               self.selected_path + ".zip",  self.get_book_result_cb)
-            return
-        self.process_downloaded_book(tempfile,  suggested_name)
-
-    def get_old_book_result_cb(self, getter, tempfile, suggested_name):
-        if self.download_content_type.startswith('text/html'):
-            # got an error page instead
-            self.download_book("http://www.gutenberg.org/dirs" +
-                               self.selected_path + "10.zip",  self.get_book_result_cb)
-            return
-        self.process_downloaded_book(tempfile,  suggested_name)
+                self._download_failed(
+                    _('Could not download ') + self.selected_title + _(
+                        ': the server returned an error.'))
+        except (urllib.error.URLError, OSError) as e:
+            logger.debug('Network error for %s: %s', url, e)
+            self._download_failed(
+                _('Could not download ') + self.selected_title + _(
+                    ': could not connect. Check the internet connection.'))
+        except Exception as e:
+            logger.exception('Unexpected error downloading %s: %s', url, e)
+            self._download_failed(
+                _('Could not download ') + self.selected_title + '.')
 
     def get_book_result_cb(self, getter, tempfile, suggested_name):
-        if self.download_content_type.startswith('text/html'):
-            # got an error page instead
-            self.get_book_error_cb(getter, 'HTTP Error')
+        url = getter._url
+        try:
+            bookurl.prepare_downloaded_file(tempfile, url)
+        except Exception as e:
+            logger.debug('Downloaded file from %s is not usable: %s', url, e)
+            if self._try_next_download('%s: %s' % (url, e)):
+                return
+            self._download_failed(
+                _('Could not download ') + self.selected_title + _(
+                    ': the downloaded file is not a readable book.'))
             return
-        self.process_downloaded_book(tempfile,  suggested_name)
+        try:
+            self.process_downloaded_book(tempfile,  suggested_name)
+        except Exception as e:
+            logger.exception('Could not open downloaded book: %s', e)
+            self._download_failed(
+                _('Could not open ') + self.selected_title + '.')
 
     def get_book_progress_cb(self, getter, bytes_downloaded):
         if self.download_content_length > 0:
@@ -1296,18 +1335,20 @@ class ReadEtextsActivity(activity.Activity):
         Gdk.threads_leave()
 
     def set_downloaded_bytes(self, bytes,  total):
-        fraction = float(bytes) / float(total)
+        if total > 0:
+            fraction = float(bytes) / float(total)
+        else:
+            fraction = 0.0
         self.progressbar.set_fraction(fraction)
 
     def clear_downloaded_bytes(self):
         self.progressbar.set_fraction(0.0)
 
     def get_book_error_cb(self, getter, err):
-        self.list_scroller.props.sensitive = True
-        self.progressbar.hide()
         logger.debug("Error getting document: %s", err)
-        self.alert(_('Error'), _('Could not download ') +
-                   self.selected_title + _(' path in catalog may be incorrect.'))
+        self._download_failed(_('Could not download ') +
+                              self.selected_title + _(
+                                  ': the download was interrupted.'))
         self.download_content_length = 0
         self.download_content_type = None
 
